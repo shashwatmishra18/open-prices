@@ -1,4 +1,5 @@
 import decimal
+import logging
 
 from django.contrib.postgres.fields import ArrayField
 from django.core.validators import MinValueValidator, ValidationError
@@ -27,6 +28,9 @@ from open_prices.products.models import Product
 from open_prices.proofs import constants as proof_constants
 from open_prices.proofs.models import Proof
 from open_prices.users.models import User
+
+
+logger = logging.getLogger(__name__)
 
 
 class PriceQuerySet(models.QuerySet):
@@ -155,6 +159,8 @@ class PriceQuerySet(models.QuerySet):
 
 
 class Price(models.Model):
+    _duplicate_price_ids: list[int]
+
     TYPE_PRODUCT_FIELDS = ["product_code"]
     TYPE_CATEGORY_FIELDS = ["category_tag", "labels_tags", "origins_tags"]
     UPDATE_FIELDS = [
@@ -546,6 +552,19 @@ def price_post_create_update_tags(sender, instance, created, **kwargs):
 
 
 @receiver(signals.pre_delete, sender=Price)
+def price_pre_delete_collect_duplicates(
+    sender: type[Price], instance: Price, using: str, **kwargs: object
+) -> None:
+    # SET_NULL clears the links before post_delete. Capture IDs only, since
+    # some of the copies may themselves be part of the same bulk deletion.
+    instance._duplicate_price_ids = list(
+        Price.objects.using(using)
+        .filter(duplicate_of_id=instance.pk)
+        .values_list("pk", flat=True)
+    )
+
+
+@receiver(signals.pre_delete, sender=Price)
 def price_pre_delete_update_price_tag(sender, instance, **kwargs):
     instance.price_tags.update(
         status=None,
@@ -582,16 +601,24 @@ def price_post_delete_decrement_counts(sender, instance, **kwargs):
 
 
 @receiver(signals.post_delete, sender=Price)
-def price_post_delete_update_duplicate_of(sender, instance, **kwargs):
-    """When a price is deleted, we need to update the duplicate_of field
-    of any prices that were marked as duplicates of this price.
-    We set their duplicate_of field to None and save the price, so that
-    the search for possible duplicates is run again."""
-    # Sort by created descending, so that the most recent price is
-    # re-evaluated first
-    for price in Price.objects.filter(duplicate_of_id=instance.id).order_by("-created"):
-        price.duplicate_of = None
-        price.save(update_fields=["duplicate_of"])
+def price_post_delete_update_duplicate_of(
+    sender: type[Price], instance: Price, using: str, **kwargs: object
+) -> None:
+    survivors = (
+        Price.objects.using(using)
+        .filter(pk__in=instance._duplicate_price_ids)
+        .order_by("-created")
+    )
+    for price in survivors:
+        try:
+            price.save(using=using, update_fields=["duplicate_of"])
+        except ValidationError:
+            # An invalid legacy row has already been detached by SET_NULL.
+            logger.warning(
+                "Cannot reclassify price %s after deleting price %s",
+                price.pk,
+                instance.pk,
+            )
 
 
 class PriceStatistics5y(models.Model):

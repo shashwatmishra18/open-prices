@@ -1,6 +1,7 @@
 import datetime
 import json
 from decimal import Decimal
+from typing import cast
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
@@ -1411,6 +1412,80 @@ class PriceModelDeleteTest(TestCase):
         self.assertEqual(self.user_proof.price_count, 0)
         self.assertEqual(self.location.price_count, 0)
         self.assertEqual(self.product.price_count, 0)
+
+    def create_duplicates(self, count: int) -> list[Price]:
+        reference = self.price
+        duplicates = cast(
+            list[Price],
+            [
+                PriceFactory(
+                    proof_id=reference.proof_id,
+                    location_osm_id=self.location.osm_id,
+                    location_osm_type=self.location.osm_type,
+                    product_code=self.product.code,
+                    owner=self.user_session.user.user_id,
+                    price=reference.price,
+                    date=reference.date,
+                    currency=reference.currency,
+                    created=reference.created + datetime.timedelta(seconds=index + 1),
+                )
+                for index in range(count)
+            ],
+        )
+        for duplicate in duplicates:
+            self.assertEqual(duplicate.duplicate_of_id, reference.id)
+        return duplicates
+
+    def test_delete_reference_reassigns_surviving_duplicates(self) -> None:
+        first, second = self.create_duplicates(2)
+
+        self.price.delete()
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertIsNone(first.duplicate_of_id)
+        self.assertEqual(second.duplicate_of_id, first.id)
+
+    def test_bulk_delete_reassigns_only_surviving_duplicates(self) -> None:
+        first, second, third = self.create_duplicates(3)
+
+        Price.objects.filter(id__in=[self.price.id, first.id]).delete()
+
+        second.refresh_from_db()
+        third.refresh_from_db()
+        self.assertIsNone(second.duplicate_of_id)
+        self.assertEqual(third.duplicate_of_id, second.id)
+
+    def test_delete_duplicate_preserves_reference(self) -> None:
+        first, second = self.create_duplicates(2)
+
+        first.delete()
+
+        second.refresh_from_db()
+        self.assertEqual(second.duplicate_of_id, self.price.id)
+
+    def test_invalid_copy_does_not_block_other_survivors(self) -> None:
+        first, second, invalid = self.create_duplicates(3)
+        original_clean = Price.full_clean
+
+        def validate(price: Price) -> None:
+            if price.pk == invalid.pk:
+                raise ValidationError("Legacy row")
+            original_clean(price)
+
+        with (
+            patch.object(Price, "full_clean", validate),
+            self.assertLogs("open_prices.prices.models", level="WARNING") as logs,
+        ):
+            self.price.delete()
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        invalid.refresh_from_db()
+        self.assertIsNone(first.duplicate_of_id)
+        self.assertEqual(second.duplicate_of_id, first.pk)
+        self.assertIsNone(invalid.duplicate_of_id)
+        self.assertIn(f"Cannot reclassify price {invalid.pk}", logs.output[0])
 
     def test_flags_are_kept_and_closed(self):
         price_id = self.price.id
